@@ -13,6 +13,8 @@
 
 #include <QMainWindow>
 #include <QElapsedTimer>
+#include <QPointer>
+#include <QStringList>
 
 #include "deconz/types.h"
 #include "deconz/aps_controller.h"
@@ -44,6 +46,7 @@ struct QextPortInfo;
 class QLabel;
 class QPushButton;
 class QTableView;
+class QPluginLoader;
 class NodeInterface;
 
 class MainWindow : public QMainWindow
@@ -72,6 +75,9 @@ public Q_SLOTS:
 
 private Q_SLOTS:
     void loadPluginsStage2();
+    void loadConnMonitorPlugin();
+    void unloadConnMonitorPlugin();
+    void releaseConnMonitorUi();
     void onNetStartFailed(uint8_t zdoStatus);
     void onControllerEvent(const zmNetEvent &event);
     void onSelectionChanged();
@@ -136,6 +142,10 @@ private:
     };
     void setState(State state, int line);
     void updateLogo();
+    QDockWidget *createPluginDock(deCONZ::NodeInterface *ifaceNode, QDockWidget *&tabDock);
+    void addConnMonitorMenuActions();
+    void updateConnMonitorMenuActions();
+    QStringList findConnMonitorPluginFiles() const;
 
     State m_state;
 
@@ -187,6 +197,15 @@ private:
     zmBindDropbox *m_bindDropbox;
     bool m_devUpdateCanditate;
     QObject *m_restPlugin = nullptr;
+    QPluginLoader *m_connMonitorLoader = nullptr;
+    QPointer<QObject> m_connMonitorPlugin;
+    deCONZ::NodeInterface *m_connMonitorIface = nullptr;
+    QDockWidget *m_dockConnMonitor = nullptr;
+    QAction *m_connMonitorPanelAction = nullptr;
+    QAction *m_actionLoadConnMonitor = nullptr;
+    QAction *m_actionUnloadConnMonitor = nullptr;
+    bool m_connMonitorUnloadQueued = false;
+    bool m_connMonitorShuttingDown = false;
     std::vector<deCONZ::NodeInterface*> m_plugins;
     std::vector<deCONZ::DeviceEntry> m_devs;
     deCONZ::DeviceEnumerator *m_devEnum;

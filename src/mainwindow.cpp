@@ -11,6 +11,7 @@
 #include <QDebug>
 #include <QDateTime>
 #include <QInputDialog>
+#include <QLayout>
 #include <QGraphicsScene>
 #include <QGraphicsItem>
 #include <QHeaderView>
@@ -27,13 +28,20 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QUrl>
 #include <QPixmapCache>
+#include <QLibrary>
 #include <QPluginLoader>
+#include <QMetaObject>
 #include <QScreen>
 #include <QSortFilterProxyModel>
+#include <QThread>
+#include <QTimer>
 #include <QWindow>
+#include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <actor/plugin_loader.h>
 #include "actor/service.h"
 #include "deconz/u_platform.h"
@@ -815,6 +823,14 @@ MainWindow::MainWindow(QWidget *parent) :
 
 MainWindow::~MainWindow()
 {
+    // QWidget emits destroyed() before deleting children. Release the
+    // connectivity panel while its plugin library is still mapped.
+    m_connMonitorShuttingDown = true;
+    if (m_connMonitorIface)
+    {
+        unloadConnMonitorPlugin();
+    }
+
     protocol_exit();
 
     _clusterInfo = nullptr;
@@ -1253,6 +1269,85 @@ void MainWindow::setDeviceState(deCONZ::State state)
     Q_UNUSED(state);
 }
 
+static const char ConnMonitorPluginName[] = "Connectivity Monitor";
+
+/*! Returns true if the library file itself is named like the Connectivity Monitor plugin.
+    Only the file name is checked, a directory called conn_monitor must not match other plugins.
+ */
+static bool isConnMonitorFileName(const QString &filePath)
+{
+    return QFileInfo(filePath).fileName().contains(QLatin1String("conn_monitor"));
+}
+
+static bool isConnMonitorPlugin(deCONZ::NodeInterface *ifaceNode)
+{
+    return ifaceNode && ifaceNode->name() && strcmp(ifaceNode->name(), ConnMonitorPluginName) == 0;
+}
+
+/*! Prepares a loader so the Connectivity Monitor library can be unloaded later.
+    QPluginLoader sets PreventUnloadHint by default. On Linux that opens the
+    library with RTLD_NODELETE, so dlclose() leaves it mapped. Qt only replaces
+    load hints while the loader has no file name; afterwards hints are merged
+    with OR and the flag cannot be cleared. The file name is therefore set last.
+ */
+static bool prepareConnMonitorLoader(QPluginLoader *loader, const QString &filePath)
+{
+    if (!loader || loader->isLoaded() || filePath.isEmpty())
+    {
+        return false;
+    }
+
+    // A loader that already has a file name cannot clear PreventUnloadHint.
+    // Reset through a path that does not exist, so fileName() becomes empty.
+    // An empty name is not used: Qt would search library paths for lib.so.
+    if (!loader->fileName().isEmpty())
+    {
+        loader->setFileName(QLatin1String("/deconz-conn-monitor-loader-reset"));
+    }
+
+    if (!loader->fileName().isEmpty())
+    {
+        DBG_Printf(DBG_ERROR, "failed to reset Connectivity Monitor loader\n");
+        return false;
+    }
+
+    loader->setLoadHints(loader->loadHints() & ~QLibrary::PreventUnloadHint);
+    loader->setFileName(filePath);
+
+    if (loader->loadHints() & QLibrary::PreventUnloadHint)
+    {
+        DBG_Printf(DBG_ERROR, "Connectivity Monitor library would stay mapped after unload\n");
+        return false;
+    }
+
+    return true;
+}
+
+static bool cdPluginDirectory(QDir *dir)
+{
+    QString plugins;
+#if defined(__linux__)
+    if (dir->absolutePath().endsWith("bin"))
+    {
+        plugins = "../share/deCONZ/plugins";
+    }
+    else
+    {
+        plugins = "plugins";
+    }
+#endif
+#ifdef __APPLE__
+    dir->cdUp();
+    dir->cd("PlugIns");
+    plugins = dir->path();
+#endif
+#ifdef _WIN32
+    plugins = "plugins"; // windows
+#endif
+
+    return dir->cd(plugins);
+}
+
 void ListPluginFilesRecursive(const QString &path, QStringList *out, int depth)
 {
     if (depth > 4)
@@ -1289,29 +1384,9 @@ void MainWindow::loadPlugIns()
 {
     QDir dir(qApp->applicationDirPath());
 
-    QString plugins;
-#if defined(__linux__)
-    if (dir.absolutePath().endsWith("bin"))
+    if (!cdPluginDirectory(&dir))
     {
-        plugins = "../share/deCONZ/plugins";
-    }
-    else
-    {
-        plugins = "plugins";
-    }
-#endif
-#ifdef __APPLE__
-    dir.cdUp();
-    dir.cd("PlugIns");
-    plugins = dir.path();
-#endif
-#ifdef _WIN32
-    plugins = "plugins"; // windows
-#endif
-
-    if (!dir.cd(plugins))
-    {
-        DBG_Printf(DBG_INFO, "%s/%s no plugin directory found\n", qPrintable(qApp->applicationDirPath()), qPrintable(plugins));
+        DBG_Printf(DBG_INFO, "%s no plugin directory found\n", qPrintable(qApp->applicationDirPath()));
         return;
     }
 
@@ -1328,7 +1403,21 @@ void MainWindow::loadPlugIns()
         AM_LoadPlugin(qPrintable(absFilePath));
 #endif
 
-        QPluginLoader *pluginLoader =  new QPluginLoader(absFilePath, this);
+        const bool connMonitorFile = isConnMonitorFileName(absFilePath);
+        QPluginLoader *pluginLoader = nullptr;
+        if (connMonitorFile)
+        {
+            pluginLoader = new QPluginLoader(this);
+            if (!prepareConnMonitorLoader(pluginLoader, absFilePath))
+            {
+                pluginLoader->deleteLater();
+                continue;
+            }
+        }
+        else
+        {
+            pluginLoader = new QPluginLoader(absFilePath, this);
+        }
 
         deCONZ::NodeInterface *ifaceNode = nullptr;
         QObject *plugin = pluginLoader->instance();
@@ -1339,6 +1428,11 @@ void MainWindow::loadPlugIns()
             Q_ASSERT(ifaceNode && ifaceNode->name());
             if (ifaceNode && ifaceNode->name() == nullptr)
             {
+                if (connMonitorFile)
+                {
+                    pluginLoader->unload();
+                    pluginLoader->deleteLater();
+                }
                 continue;
             }
         }
@@ -1346,19 +1440,64 @@ void MainWindow::loadPlugIns()
         if (!plugin || !ifaceNode || !ifaceNode->name())
         {
             DBG_Printf(DBG_ERROR, "error loading plugin: %s\n", qPrintable(pluginLoader->errorString()));
+            if (connMonitorFile)
+            {
+                pluginLoader->unload();
+                pluginLoader->deleteLater();
+            }
+            continue;
+        }
+
+        // Only the plugin name decides what is tracked as the Connectivity Monitor.
+        const bool connMonitor = isConnMonitorPlugin(ifaceNode);
+
+        if (connMonitorFile && !connMonitor)
+        {
+            // This library was made unloadable, so it must not stay registered as a regular plugin.
+            DBG_Printf(DBG_ERROR, "ignoring plugin %s: name is not Connectivity Monitor: %s\n",
+                       qPrintable(absFilePath), ifaceNode->name());
+            pluginLoader->unload();
+            pluginLoader->deleteLater();
+            continue;
+        }
+
+        if (connMonitor && !connMonitorFile)
+        {
+            // This file was opened with Qt's default PreventUnloadHint, so the library
+            // cannot be unmapped. Do not register a second monitor beside the unloadable one.
+            DBG_Printf(DBG_ERROR, "ignoring Connectivity Monitor %s: file name must contain conn_monitor\n",
+                       qPrintable(absFilePath));
+            pluginLoader->unload();
+            pluginLoader->deleteLater();
+            continue;
+        }
+
+        if (connMonitor && m_connMonitorLoader)
+        {
+            DBG_Printf(DBG_INFO, "ignoring extra Connectivity Monitor plugin: %s\n", qPrintable(absFilePath));
+            pluginLoader->unload();
+            pluginLoader->deleteLater();
             continue;
         }
 
         connect(this, &QObject::destroyed, this, [pluginLoader]() {
-            if (pluginLoader->isLoaded())
+            if (pluginLoader && pluginLoader->isLoaded())
                 pluginLoader->unload();
 
-            pluginLoader->deleteLater();
+            if (pluginLoader)
+                pluginLoader->deleteLater();
         });
 
         if (strstr(ifaceNode->name(), "REST"))
         {
             m_restPlugin = plugin;
+        }
+
+        if (connMonitor && connMonitorFile)
+        {
+            m_connMonitorLoader = pluginLoader;
+            m_connMonitorPlugin = plugin;
+            m_connMonitorIface = ifaceNode;
         }
 
         DBG_Printf(DBG_INFO, "found node plugin: %s - %s\n", qPrintable(fileName), ifaceNode->name());
@@ -1427,6 +1566,65 @@ void MainWindow::onNodeDeselected()
     deleteNodeAction->setEnabled(false);
 }
 
+QDockWidget *MainWindow::createPluginDock(deCONZ::NodeInterface *ifaceNode, QDockWidget *&tabDock)
+{
+    if (!ifaceNode || ifaceNode->name() == nullptr)
+    {
+        return nullptr;
+    }
+
+    if (!ifaceNode->hasFeature(deCONZ::NodeInterface::WidgetFeature))
+    {
+        return nullptr;
+    }
+
+    QWidget *w = ifaceNode->createWidget();
+    if (!w)
+    {
+        return nullptr;
+    }
+
+    QString name(ifaceNode->name());
+    QString dockName = name;
+    if (!w->windowTitle().isEmpty() && w->windowTitle() != QLatin1String("Form"))
+    {
+        dockName = w->windowTitle();
+    }
+    if (w->layout())
+    {
+        w->layout()->setContentsMargins(0,0,0,0);
+    }
+    QDockWidget *dock = new QDockWidget(dockName, this);
+    dock->setObjectName(name.trimmed().replace(" ", ""));
+    dock->setTitleBarWidget(new QWidget()); // don't show title bar
+    dock->setWidget(w);
+    dock->hide();
+    //dock->setBackgroundRole(QPalette::Highlight);
+    //dock->setAutoFillBackground(true);
+    if (!restoreDockWidget(dock))
+    {
+        addDockWidget(Qt::LeftDockWidgetArea, dock);
+        tabifyDockWidget(tabDock, dock);
+    }
+    else if (dock->isVisible())
+    {
+        m_showPanelActions.append(dock->toggleViewAction());
+    }
+
+    dock->hide();
+
+    tabDock = dock;
+
+    if (strstr(ifaceNode->name(), "OTA"))
+    {
+        m_menuPlugins->addAction(dock->toggleViewAction());
+        m_dockOta = dock;
+    }
+
+    m_menuPanels->addAction(dock->toggleViewAction());
+    return dock;
+}
+
 void MainWindow::loadPluginsStage2()
 {
     QList<QDockWidget*> dockList = tabifiedDockWidgets(m_dockNodeInfo);
@@ -1448,52 +1646,12 @@ void MainWindow::loadPluginsStage2()
             continue;
         }
 
-        QString name(ifaceNode->name());
-
         // provides a Widget?
-        if (ifaceNode->hasFeature(deCONZ::NodeInterface::WidgetFeature))
+        QDockWidget *dock = createPluginDock(ifaceNode, tabDock);
+        if (dock && isConnMonitorPlugin(ifaceNode))
         {
-            QWidget *w = ifaceNode->createWidget();
-            if (w)
-            {
-                QString dockName = name;
-                if (!w->windowTitle().isEmpty() && w->windowTitle() != QLatin1String("Form"))
-                {
-                    dockName = w->windowTitle();
-                }
-                if (w->layout())
-                {
-                    w->layout()->setContentsMargins(0,0,0,0);
-                }
-                QDockWidget *dock = new QDockWidget(dockName, this);
-                dock->setObjectName(name.trimmed().replace(" ", ""));
-                dock->setTitleBarWidget(new QWidget()); // don't show title bar
-                dock->setWidget(w);
-                dock->hide();
-                //dock->setBackgroundRole(QPalette::Highlight);
-                //dock->setAutoFillBackground(true);
-                if (!restoreDockWidget(dock))
-                {
-                    addDockWidget(Qt::LeftDockWidgetArea, dock);
-                    tabifyDockWidget(tabDock, dock);
-                }
-                else if (dock->isVisible())
-                {
-                    m_showPanelActions.append(dock->toggleViewAction());
-                }
-
-                dock->hide();
-
-                tabDock = dock;
-
-                if (strstr(ifaceNode->name(), "OTA"))
-                {
-                    m_menuPlugins->addAction(dock->toggleViewAction());
-                    m_dockOta = dock;
-                }
-
-                m_menuPanels->addAction(dock->toggleViewAction());
-            }
+            m_dockConnMonitor = dock;
+            m_connMonitorPanelAction = dock->toggleViewAction();
         }
 
         // provides a Dialog?
@@ -1535,10 +1693,327 @@ void MainWindow::loadPluginsStage2()
         }
     }
 
+    addConnMonitorMenuActions();
+
     if (!m_menuPlugins->isEnabled())
     {
         m_menuPlugins->setEnabled(true);
     }
+}
+
+QStringList MainWindow::findConnMonitorPluginFiles() const
+{
+    QStringList matches;
+    QDir dir(qApp->applicationDirPath());
+    if (!cdPluginDirectory(&dir))
+    {
+        DBG_Printf(DBG_INFO, "%s no plugin directory found\n", qPrintable(qApp->applicationDirPath()));
+        return matches;
+    }
+
+    QStringList fileList;
+    ListPluginFilesRecursive(dir.absolutePath(), &fileList, 0);
+    const QStringList &fileListConst = fileList; // prevent detach warning
+
+    for (const QString &fileName: fileListConst)
+    {
+        if (isConnMonitorFileName(fileName))
+        {
+            matches.append(dir.absoluteFilePath(fileName));
+        }
+    }
+
+    return matches;
+}
+
+void MainWindow::addConnMonitorMenuActions()
+{
+    if (m_actionLoadConnMonitor || m_actionUnloadConnMonitor)
+    {
+        updateConnMonitorMenuActions();
+        return;
+    }
+
+    m_menuPlugins->addSeparator();
+    m_actionLoadConnMonitor = m_menuPlugins->addAction(tr("Load Connectivity Monitor"));
+    m_actionUnloadConnMonitor = m_menuPlugins->addAction(tr("Unload Connectivity Monitor"));
+
+    connect(m_actionLoadConnMonitor, &QAction::triggered, this, &MainWindow::loadConnMonitorPlugin);
+    connect(m_actionUnloadConnMonitor, &QAction::triggered, this, [this]() {
+        if (m_connMonitorUnloadQueued)
+        {
+            return;
+        }
+
+        m_connMonitorUnloadQueued = true;
+        QTimer::singleShot(0, this, [this]() {
+            m_connMonitorUnloadQueued = false;
+            unloadConnMonitorPlugin();
+        });
+    });
+
+    updateConnMonitorMenuActions();
+}
+
+void MainWindow::updateConnMonitorMenuActions()
+{
+    const bool loaded = m_connMonitorIface && isConnMonitorPlugin(m_connMonitorIface);
+
+    if (m_actionLoadConnMonitor)
+    {
+        m_actionLoadConnMonitor->setEnabled(!loaded);
+    }
+    if (m_actionUnloadConnMonitor)
+    {
+        m_actionUnloadConnMonitor->setEnabled(loaded);
+    }
+}
+
+void MainWindow::loadConnMonitorPlugin()
+{
+    if (m_connMonitorIface && isConnMonitorPlugin(m_connMonitorIface))
+    {
+        DBG_Printf(DBG_INFO, "Connectivity Monitor already loaded\n");
+        updateConnMonitorMenuActions();
+        return;
+    }
+
+    QStringList candidates;
+    if (m_connMonitorLoader && (m_connMonitorLoader->isLoaded() || QFile::exists(m_connMonitorLoader->fileName())))
+    {
+        candidates.append(m_connMonitorLoader->fileName());
+    }
+
+    const QStringList foundFiles = findConnMonitorPluginFiles();
+    for (const QString &foundFile: foundFiles)
+    {
+        if (!candidates.contains(foundFile))
+        {
+            candidates.append(foundFile);
+        }
+    }
+
+    if (candidates.isEmpty())
+    {
+        DBG_Printf(DBG_ERROR, "Connectivity Monitor plugin library not found\n");
+        return;
+    }
+
+    QPluginLoader *pluginLoader = nullptr;
+    QObject *plugin = nullptr;
+    deCONZ::NodeInterface *ifaceNode = nullptr;
+    QString absFilePath;
+
+    for (const QString &candidate: candidates)
+    {
+        absFilePath = candidate;
+        pluginLoader = nullptr;
+        plugin = nullptr;
+        ifaceNode = nullptr;
+
+        if (m_connMonitorLoader && m_connMonitorLoader->fileName() == candidate)
+        {
+            pluginLoader = m_connMonitorLoader;
+        }
+        else
+        {
+            pluginLoader = new QPluginLoader(this);
+        }
+
+        if (!pluginLoader->isLoaded() && !prepareConnMonitorLoader(pluginLoader, absFilePath))
+        {
+            if (pluginLoader != m_connMonitorLoader)
+            {
+                pluginLoader->deleteLater();
+            }
+            continue;
+        }
+
+        // load() takes this loader's reference even if the library stayed mapped after a failed unload,
+        // otherwise a later unload() would be refused.
+        plugin = pluginLoader->load() ? pluginLoader->instance() : nullptr;
+        if (plugin)
+        {
+            ifaceNode = qobject_cast<deCONZ::NodeInterface *>(plugin);
+        }
+
+        if (plugin && ifaceNode && ifaceNode->name() && isConnMonitorPlugin(ifaceNode))
+        {
+            break;
+        }
+
+        if (!plugin || !ifaceNode || !ifaceNode->name())
+        {
+            DBG_Printf(DBG_ERROR, "error loading plugin: %s\n", qPrintable(pluginLoader->errorString()));
+        }
+        else
+        {
+            DBG_Printf(DBG_ERROR, "refusing to hot-load plugin, name is not Connectivity Monitor: %s\n", ifaceNode->name());
+        }
+
+        pluginLoader->unload();
+        if (pluginLoader != m_connMonitorLoader)
+        {
+            pluginLoader->deleteLater();
+        }
+        pluginLoader = nullptr;
+        plugin = nullptr;
+        ifaceNode = nullptr;
+    }
+
+    if (!pluginLoader || !plugin || !ifaceNode || !isConnMonitorPlugin(ifaceNode))
+    {
+        DBG_Printf(DBG_ERROR, "Connectivity Monitor plugin library not found\n");
+        return;
+    }
+
+    if (pluginLoader != m_connMonitorLoader)
+    {
+        connect(this, &QObject::destroyed, this, [pluginLoader]() {
+            if (pluginLoader && pluginLoader->isLoaded())
+                pluginLoader->unload();
+
+            if (pluginLoader)
+                pluginLoader->deleteLater();
+        });
+    }
+
+    DBG_Printf(DBG_INFO, "found node plugin: %s - %s\n", qPrintable(absFilePath), ifaceNode->name());
+
+    deCONZ::controller()->addNodePlugin(ifaceNode);
+    m_plugins.push_back(ifaceNode);
+
+    m_connMonitorLoader = pluginLoader;
+    m_connMonitorPlugin = plugin;
+    m_connMonitorIface = ifaceNode;
+
+    QList<QDockWidget*> dockList = tabifiedDockWidgets(m_dockNodeInfo);
+    QDockWidget *tabDock = nullptr;
+
+    if (!dockList.isEmpty())
+    {
+        tabDock = dockList.last();
+    }
+    else
+    {
+        tabDock = m_dockNodeInfo;
+    }
+
+    QDockWidget *dock = createPluginDock(ifaceNode, tabDock);
+    if (dock)
+    {
+        m_dockConnMonitor = dock;
+        m_connMonitorPanelAction = dock->toggleViewAction();
+    }
+
+    updateConnMonitorMenuActions();
+}
+
+void MainWindow::releaseConnMonitorUi()
+{
+    QObject *plugin = m_connMonitorPlugin;
+
+    if (plugin)
+    {
+        if (!QMetaObject::invokeMethod(plugin, "prepareUnload", Qt::DirectConnection))
+        {
+            DBG_Printf(DBG_INFO, "Connectivity Monitor prepareUnload not found\n");
+        }
+
+        deCONZ::ApsController *apsCtrl = deCONZ::ApsController::instance();
+        if (apsCtrl)
+        {
+            disconnect(apsCtrl, nullptr, plugin, nullptr);
+            disconnect(plugin, nullptr, apsCtrl, nullptr);
+        }
+    }
+
+    if (m_connMonitorPanelAction)
+    {
+        m_menuPanels->removeAction(m_connMonitorPanelAction);
+        m_showPanelActions.removeAll(m_connMonitorPanelAction);
+        m_connMonitorPanelAction = nullptr;
+    }
+
+    if (m_dockConnMonitor)
+    {
+        // setWidget(nullptr) only removes the widget from the dock layout.
+        // The dock remains the parent until the plugin destroys the widget.
+        m_dockConnMonitor->setWidget(nullptr);
+    }
+
+    if (plugin)
+    {
+        if (!QMetaObject::invokeMethod(plugin, "destroyWidgetSlot", Qt::DirectConnection))
+        {
+            DBG_Printf(DBG_INFO, "Connectivity Monitor destroyWidgetSlot not found\n");
+        }
+    }
+
+    if (m_dockConnMonitor)
+    {
+        removeDockWidget(m_dockConnMonitor);
+        delete m_dockConnMonitor;
+        m_dockConnMonitor = nullptr;
+    }
+}
+
+void MainWindow::unloadConnMonitorPlugin()
+{
+    if (QThread::currentThread() != thread())
+    {
+        QTimer::singleShot(0, this, &MainWindow::unloadConnMonitorPlugin);
+        return;
+    }
+
+    if (!m_connMonitorIface || !isConnMonitorPlugin(m_connMonitorIface))
+    {
+        DBG_Printf(DBG_INFO, "refusing unload: plugin is not Connectivity Monitor\n");
+        updateConnMonitorMenuActions();
+        return;
+    }
+
+    // Qt deletes the root component inside unload(), also when unloading the library fails afterwards.
+    // The guarded pointer tells whether the instance survived.
+    const QPointer<QObject> plugin = m_connMonitorPlugin;
+    deCONZ::NodeInterface *ifaceNode = m_connMonitorIface;
+
+    releaseConnMonitorUi();
+
+    m_plugins.erase(std::remove(m_plugins.begin(), m_plugins.end(), ifaceNode), m_plugins.end());
+    m_connMonitorIface = nullptr;
+    m_connMonitorPlugin = nullptr;
+
+    // Destroy the widget first, then let QPluginLoader destroy the root component.
+    if (m_connMonitorLoader && m_connMonitorLoader->isLoaded())
+    {
+        if (!m_connMonitorLoader->unload())
+        {
+            DBG_Printf(DBG_ERROR, "failed to unload Connectivity Monitor: %s\n",
+                       qPrintable(m_connMonitorLoader->errorString()));
+
+            // unload() dropped this loader's reference. Take it again before the plugin is
+            // registered once more, otherwise the next unload would be refused.
+            if (!m_connMonitorShuttingDown && plugin && m_connMonitorLoader->load())
+            {
+                QMetaObject::invokeMethod(plugin.data(), "resumeAfterFailedUnload", Qt::DirectConnection);
+                m_plugins.push_back(ifaceNode);
+                m_connMonitorPlugin = plugin;
+                m_connMonitorIface = ifaceNode;
+
+                QList<QDockWidget*> dockList = tabifiedDockWidgets(m_dockNodeInfo);
+                QDockWidget *tabDock = dockList.isEmpty() ? m_dockNodeInfo : dockList.last();
+                QDockWidget *dock = createPluginDock(ifaceNode, tabDock);
+                if (dock)
+                {
+                    m_dockConnMonitor = dock;
+                    m_connMonitorPanelAction = dock->toggleViewAction();
+                }
+            }
+        }
+    }
+
+    updateConnMonitorMenuActions();
 }
 
 /*! Init the auto connection manager.

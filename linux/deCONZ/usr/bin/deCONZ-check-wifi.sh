@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 #
 # exit 1 = wlan0 down
 # exit 2 = some files are missing or incomplete

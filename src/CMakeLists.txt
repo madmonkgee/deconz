@@ -297,6 +297,10 @@ if (APPLE)
         LIBRARY DESTINATION deCONZ.app/Contents/Plugins
     )
 
+    install(TARGETS conn_monitor_plugin
+        LIBRARY DESTINATION deCONZ.app/Contents/Plugins
+    )
+
     install(FILES "${CMAKE_CURRENT_LIST_DIR}/../icons/deconz.icns"
         DESTINATION deCONZ.app/Contents/Resources)
 
@@ -310,7 +314,7 @@ if (APPLE)
         DESTINATION deCONZ.app/Contents/Resources/devices)
 endif()
 
-if (${CMAKE_HOST_SYSTEM_NAME} MATCHES "Linux")
+if (${CMAKE_SYSTEM_NAME} MATCHES "Linux")
     install(TARGETS deCONZ deCONZLib deconzsqlite3
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

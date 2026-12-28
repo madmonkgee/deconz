@@ -10,6 +10,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <QByteArray>
 #include <QGraphicsScene>
 #include <QTimer>
 #include <sqlite3.h>
@@ -42,7 +43,14 @@ bool openDb()
 
     DBG_Assert(rc == SQLITE_OK);
     if (rc != SQLITE_OK)
+    {
+        if (db)
+        {
+            sqlite3_close(db);
+            db = nullptr;
+        }
         return false;
+    }
 
     const char *sql = "PRAGMA foreign_keys = ON"; // must be enabled at runtime for each connection
     rc = sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
@@ -51,7 +59,25 @@ bool openDb()
         return true;
 
     DBG_Printf(DBG_ERROR, "CTRL can't open database: %s\n", sqlite3_errmsg(db));
+    sqlite3_close(db);
+    db = nullptr;
     return false;
+}
+
+static QByteArray dbEscapeSql(const char *str)
+{
+    QByteArray out;
+    if (!str)
+        return out;
+
+    for (const char *p = str; *p; ++p)
+    {
+        if (*p == '\'')
+            out.append("''");
+        else
+            out.append(*p);
+    }
+    return out;
 }
 
 bool closeDb()
@@ -645,8 +671,9 @@ bool DB_LoadConfigValue(const char *key, QVariant *value)
     }
 
     U_sstream_init(&ss, sql, sizeof(sql));
+    const QByteArray escapedKey = dbEscapeSql(key);
     U_sstream_put_str(&ss, "SELECT key,value FROM config2 WHERE key = '");
-    U_sstream_put_str(&ss, key);
+    U_sstream_put_str(&ss, escapedKey.constData());
     U_sstream_put_str(&ss, "'");
 
     rc = sqlite3_exec(db, sql, sqliteLoadConfig2Callback, value, &errmsg);
@@ -675,8 +702,6 @@ bool DB_LoadConfigValue(const char *key, QVariant *value)
 bool DB_StoreConfigValue(const char *key, const QVariant &value)
 {
     int rc = -1;
-    char sql[1024];
-    U_SStream ss;
     char *errmsg = nullptr;
     bool result = false;
 
@@ -690,20 +715,16 @@ bool DB_StoreConfigValue(const char *key, const QVariant &value)
         return result;
     }
 
-    U_sstream_init(&ss, sql, sizeof(sql));
-    U_sstream_put_str(&ss, "UPDATE config2 SET value = '");
-    U_sstream_put_str(&ss, qPrintable(strValue));
-    U_sstream_put_str(&ss, "'");
-    U_sstream_put_str(&ss, "WHERE key = '");
-    U_sstream_put_str(&ss, key);
-    U_sstream_put_str(&ss, "';");
-
-    U_sstream_put_str(&ss, "INSERT INTO config2 (key, value) SELECT '");
-    U_sstream_put_str(&ss, key);
-    U_sstream_put_str(&ss, "', '");
-    U_sstream_put_str(&ss, qPrintable(strValue));
-    U_sstream_put_str(&ss, "' ");
-    U_sstream_put_str(&ss, "WHERE (SELECT changes() = 0);");
+    char *sql = sqlite3_mprintf(
+        "UPDATE config2 SET value = '%q' WHERE key = '%q';"
+        "INSERT INTO config2 (key, value) SELECT '%q', '%q' WHERE (SELECT changes() = 0);",
+        qPrintable(strValue), key, key, qPrintable(strValue));
+    if (!sql)
+    {
+        if (!dbWasOpen)
+            closeDb();
+        return result;
+    }
 
     rc = sqlite3_exec(db, sql, nullptr, nullptr, &errmsg);
 
@@ -719,6 +740,7 @@ bool DB_StoreConfigValue(const char *key, const QVariant &value)
     {
         result = true;
     }
+    sqlite3_free(sql);
 
     if (!dbWasOpen)
     {

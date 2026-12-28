@@ -7,14 +7,18 @@ From 2012-2024 the deCONZ core was a closed source and as of 19 April 2024 is re
 
 ## Plug-ins
 
-The core functionality is extended by plug-ins which are located in different GIT repositories. During build these are fetched as GIT sub modules and compiled automatically.
+The core functionality is extended by plug-ins that live in this repository and are compiled with the application.
 
-* REST-API https://github.com/dresden-elektronik/deconz-rest-plugin
-* OTA-Update https://github.com/dresden-elektronik/deconz-ota-plugin
+* REST-API in `src/plugins/de_web`
+* OTA-Update in `src/plugins/std_otau2`
 
-Another important sub module is the deCONZ library https://github.com/dresden-elektronik/deconz-lib which provides API interfaces for the deCONZ core as well as plug-ins.
+The deCONZ library sources are in `src/lib` and provide API interfaces for the deCONZ core as well as plug-ins.
 
 The web based Phoscon App is not part of this repository. It is fetched externally as zip file and included during  build in the resulting installer package.
+
+## Compatibility
+
+By default this build keeps the login, database, and API behavior of the previous release, so a build from `main` can still read the same database. Pass `--hardening=1` to enable the stricter checks: same-origin CORS, no default login on a fresh database, a whitelist limited to the calling key, `networkKey` omitted from `GET /api/<apikey>/config/zigbee`, webhook destinations limited to public addresses, PBKDF2 password hashes, rejection of oversized APS indications, and rejection of truncated OTA sub-elements. A PBKDF2 hash cannot be verified by a `main` build until the password is reset.
 
 ## Building
 

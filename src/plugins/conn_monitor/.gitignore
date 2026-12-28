@@ -1,0 +1,6 @@
+Makefile
+Makefile.Debug
+debug
+Makefile.Release
+release
+.qmake.stash

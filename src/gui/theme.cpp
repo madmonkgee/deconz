@@ -714,7 +714,7 @@ QRect AStyle::subControlRect(ComplexControl control, const QStyleOptionComplex *
         if (subControl == SC_GroupBoxLabel)
         {
             QRect rect = ASuper::subControlRect(control, option, subControl, widget);
-            if (widget) // normally group box header text is with zero margin to the left
+            if (widget && widget->layout()) // normally group box header text is with zero margin to the left
             { // adjust margin to be the same as content
                 int dx = widget->layout()->contentsMargins().left();
                 rect.moveLeft(dx);
