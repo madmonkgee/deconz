@@ -1,6 +1,6 @@
 [submodule "src/plugins/de_web"]
 	path = src/plugins/de_web
-	url = https://github.com/dresden-elektronik/deconz-rest-plugin.git
+	url = https://github.com/madmonkgee/deconz-rest-plugin.git
 	branch = master
 [submodule "src/plugins/std_otau2"]
 	path = src/plugins/std_otau2
@@ -13,7 +13,7 @@
 	url = https://git.sr.ht/~cryo/actor_model
 [submodule "src/lib"]
 	path = src/lib
-	url = https://github.com/dresden-elektronik/deconz-lib.git
+	url = https://github.com/madmonkgee/deconz-lib.git
 [submodule "gcfflasher"]
 	path = src/3rdparty/gcfflasher
 	url = https://github.com/dresden-elektronik/gcfflasher.git
