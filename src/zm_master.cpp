@@ -344,14 +344,14 @@ static int QItem_Send(QueueItem_t *item)
             item->state = QITEM_STATE_WAIT_CONFIRM;
             item->tref_tx = deCONZ::steadyTimeRef().ref;
             tSend = item->tref_tx;
+            return 0;
         }
-        else
-        {
-            DBG_Printf(DBG_PROT, "[Master] send cmd seq: %u, %s failed, ret: %d\n", item->cmd.seq, cmdToString(item->cmd.cmd), ret);
-        }
+
+        DBG_Printf(DBG_PROT, "[Master] send cmd seq: %u, %s failed, ret: %d\n", item->cmd.seq, cmdToString(item->cmd.cmd), ret);
+        return ret;
     }
 
-    return 0;
+    return ret;
 }
 
 static QueueItem_t *QItem_NextToSend()
@@ -619,6 +619,7 @@ void zmMaster::queNextApsDataRequest()
 
         if (!aps)
         {
+            QItem_Free(item);
             return;
         }
 
@@ -635,6 +636,7 @@ void zmMaster::queNextApsDataRequest()
         {
             DBG_Printf(DBG_ERROR, "Unknown aps request version %u, ignored\n", unsigned(aps->version()));
             emit apsdeDataRequestDone(id, ZM_STATE_ERROR);
+            QItem_Free(item);
             return;
         }
 
@@ -668,6 +670,7 @@ void zmMaster::queNextApsDataRequest()
         {
             DBG_Printf(DBG_ERROR, "APS request id: %u failed to serialize\n", (unsigned)aps->id());
             emit apsdeDataRequestDone(aps->id(), ZM_STATE_ERROR);
+            QItem_Free(item);
             return;
         }
 
@@ -677,6 +680,7 @@ void zmMaster::queNextApsDataRequest()
         {
             DBG_Printf(DBG_ERROR, "APS request id: %u too large\n", (unsigned)aps->id());
             emit apsdeDataRequestDone(aps->id(), ZM_STATE_ERROR);
+            QItem_Free(item);
             return;
         }
 
@@ -1239,6 +1243,11 @@ void zmMaster::processPacked(const zm_command *cmd)
     case ZM_CMD_APS_DATA_REQ:
     case ZM_CMD_APS_DATA_REQ_2:
     {
+        if (cmd->buffer.len < 2)
+        {
+            DBG_Printf(DBG_ERROR, "[Master] APS-DATA.request seq: %u, short payload %u\n", cmd->seq, cmd->buffer.len);
+            break;
+        }
         checkStatus0(cmd->buffer.data);
         needStatus = 0;
 
@@ -1255,12 +1264,22 @@ void zmMaster::processPacked(const zm_command *cmd)
 
     case ZM_CMD_APS_DATA_CONFIRM:
     {
+        if (cmd->buffer.len < 1)
+        {
+            DBG_Printf(DBG_ERROR, "[Master] APS-DATA.confirm seq: %u, empty payload\n", cmd->seq);
+            break;
+        }
         checkStatus0(cmd->buffer.data);
         needStatus = 0;
 
         if (cmd->status == ZM_STATE_SUCCESS)
         {
             deCONZ::ApsDataConfirm confirm;
+            if (cmd->buffer.len < 2)
+            {
+                DBG_Printf(DBG_ERROR, "[Master] APS-DATA.confirm seq: %u, short payload %u\n", cmd->seq, cmd->buffer.len);
+                break;
+            }
             const auto arr = QByteArray::fromRawData((const char*)&cmd->buffer.data[1], cmd->buffer.len - 1);
             QDataStream stream(arr);
             stream.setByteOrder(QDataStream::LittleEndian);
@@ -1284,6 +1303,11 @@ void zmMaster::processPacked(const zm_command *cmd)
     case ZM_CMD_APS_DATA_INDICATION_2:
     {
         //DBG_Assert(m_state == MASTER_BUSY);
+        if (cmd->buffer.len < 1)
+        {
+            DBG_Printf(DBG_ERROR, "[Master] APS-DATA.indication seq: %u, empty payload\n", cmd->seq);
+            break;
+        }
         checkStatus0(cmd->buffer.data);
         needStatus = 0;
 
@@ -1306,11 +1330,23 @@ void zmMaster::processPacked(const zm_command *cmd)
                 }
             }
 
+            if (cmd->buffer.len < 2)
+            {
+                DBG_Printf(DBG_ERROR, "[Master] APS-DATA.indication seq: %u, short payload %u\n", cmd->seq, cmd->buffer.len);
+                break;
+            }
+
             {
                 const QByteArray arr = QByteArray::fromRawData((const char*)&cmd->buffer.data[1], cmd->buffer.len - 1);
                 QDataStream stream(arr);
                 stream.setByteOrder(QDataStream::LittleEndian);
                 ind.readFromStream(stream);
+                if (deCONZ::appArgumentNumeric(QLatin1String("--hardening"), 0) == 1 &&
+                    stream.status() != QDataStream::Ok)
+                {
+                    DBG_Printf(DBG_ERROR, "[Master] APS-DATA.indication seq: %u, invalid payload\n", cmd->seq);
+                    break;
+                }
             }
 
             // DBG_Printf(DBG_PROT, "[Master] got APS indication rxtime: %u ms\n", ind.rxTime());
@@ -1431,6 +1467,11 @@ void zmMaster::processPacked(const zm_command *cmd)
     case ZM_CMD_READ_PARAM:
     {
         ZM_State_t status = (ZM_State_t)cmd->status;
+        if (cmd->buffer.len < 1)
+        {
+            DBG_Printf(DBG_ERROR, "[Master] read param seq: %u, empty payload\n", cmd->seq);
+            break;
+        }
         ZM_DataId_t id = (ZM_DataId_t)cmd->buffer.data[0];
 
         if (id == ZM_DID_STK_PROTOCOL_VERSION)
@@ -1528,6 +1569,11 @@ void zmMaster::processPacked(const zm_command *cmd)
         if (cmd->status == ZM_STATE_SUCCESS)
         {
             // forward data frame without status bytes
+            if (cmd->buffer.len < 2)
+            {
+                DBG_Printf(DBG_ERROR, "[Master] interpan indication seq: %u, short payload %u\n", cmd->seq, cmd->buffer.len);
+                break;
+            }
             QByteArray ind((char*)(cmd->buffer.data + 2), (int)(cmd->buffer.len - 2));
             emit interpanIndication(ind);
         }
@@ -1856,6 +1902,7 @@ int zmMaster::sendInterpanRequest(const deCONZ::TouchlinkRequest &req)
 
     if (cmd->buffer.len >= (sizeof(cmd->buffer.data)))
     {
+        QItem_Free(item);
         return -1;
     }
 
@@ -2584,7 +2631,10 @@ int zmMaster::writeParameter(ZM_DataId_t id, const uint8_t *data, uint8_t length
             return -1;
 
         if (length > (ZM_MAX_BUFFER_LEN - 1))
+        {
+            QItem_Free(item);
             return -2;
+        }
 
         cmd = &item->cmd;
         cmd->cmd = ZM_CMD_WRITE_PARAM;
@@ -2783,6 +2833,9 @@ int zmMaster::readParameterWithArg(ZM_DataId_t id, const uint8_t *data, uint8_t 
 
     if (connected())
     {
+        if (!data || length == 0 || length > (ZM_MAX_BUFFER_LEN - 1))
+            return -1;
+
         item = QItem_Alloc();
         if (!item)
             return -1;

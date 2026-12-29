@@ -8,7 +8,7 @@ set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment ve
 set(PWA_URL http://deconz.dresden-elektronik.de/phoscon_app/phoscon_app_2025-08-29.zip)
 set(WEBAPP_URL http://deconz.dresden-elektronik.de/phoscon_app/webapp_2016.zip)
 
-project(deCONZ VERSION 2.33.2)
+project(deCONZ VERSION 2.33.4)
 
 if (NOT DEFINED BUILD_CHANNEL)
     set(BUILD_CHANNEL "")
@@ -65,7 +65,7 @@ if (APPLE)
     set(PWA_DESTINATION "src/deCONZ.app/Contents/Resources/webapp")
 endif()
 
-if (${CMAKE_HOST_SYSTEM_NAME} MATCHES "Linux")
+if (${CMAKE_SYSTEM_NAME} MATCHES "Linux")
     set(PWA_DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/deCONZ/webapp")
 
     install(PROGRAMS "${CMAKE_BINARY_DIR}/src/3rdparty/gcfflasher/GCFFlasher_internal" DESTINATION "${CMAKE_INSTALL_BINDIR}" RENAME "GCFFlasher_internal.bin")
@@ -86,10 +86,24 @@ endif()
 set(PWA_PATH ${CMAKE_BINARY_DIR}/pwa.zip)
 set(WEBAPP_PATH ${CMAKE_BINARY_DIR}/webapp_2016.zip)
 
-file(DOWNLOAD ${WEBAPP_URL} ${WEBAPP_PATH} INACTIVITY_TIMEOUT 30)
+file(DOWNLOAD ${WEBAPP_URL} ${WEBAPP_PATH}
+    INACTIVITY_TIMEOUT 30
+    EXPECTED_HASH SHA256=c838fea2116b824dbe3e231d3d422c69f79d0b83072ac66a3ebabfa60143da5c
+    STATUS WEBAPP_DOWNLOAD_STATUS)
+list(GET WEBAPP_DOWNLOAD_STATUS 0 WEBAPP_DOWNLOAD_CODE)
+if (NOT WEBAPP_DOWNLOAD_CODE EQUAL 0)
+    message(FATAL_ERROR "Failed to download ${WEBAPP_URL}")
+endif()
 file(ARCHIVE_EXTRACT INPUT ${WEBAPP_PATH})
 
-file(DOWNLOAD ${PWA_URL} ${PWA_PATH} INACTIVITY_TIMEOUT 30)
+file(DOWNLOAD ${PWA_URL} ${PWA_PATH}
+    INACTIVITY_TIMEOUT 30
+    EXPECTED_HASH SHA256=f17dcd7de0304ed44aca050fd984b6f8f0817f22ef109bce381e40ee416523b8
+    STATUS PWA_DOWNLOAD_STATUS)
+list(GET PWA_DOWNLOAD_STATUS 0 PWA_DOWNLOAD_CODE)
+if (NOT PWA_DOWNLOAD_CODE EQUAL 0)
+    message(FATAL_ERROR "Failed to download ${PWA_URL}")
+endif()
 file(ARCHIVE_EXTRACT INPUT ${PWA_PATH})
 
 if (PWA_DESTINATION)

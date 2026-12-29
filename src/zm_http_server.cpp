@@ -12,6 +12,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileSystemWatcher>
+#include <QHostAddress>
 #include <QSettings>
 #include "deconz/u_platform.h"
 #include "zm_http_server.h"
@@ -243,7 +244,11 @@ static void httpThreadFunc(void *arg)
                             if (N_SslCanRead(&cli.sslSock))
                             {
                                 int n = N_SslRead(&cli.sslSock, d->ioBuf.data(), d->ioBuf.size() - 1);
-                                if (n <= 0)
+                                if (n == -2)
+                                {
+                                    // TCP data arrived, but the TLS record is not complete yet.
+                                }
+                                else if (n <= 0)
                                 {
                                     needsClose = true;
                                 }
@@ -306,6 +311,7 @@ HttpServer::HttpServer(QObject *parent) :
     d->q = this;
     httpInstance = this;
     privHttpInstance = d;
+    U_thread_mutex_init(&d->mutex);
 
     d->serverRoot = "/";
     connect(this, SIGNAL(newConnection()),
@@ -441,6 +447,7 @@ HttpServer::HttpServer(QObject *parent) :
     }
 
     U_memset(&d->httpsSock, 0, sizeof(d->httpsSock));
+    d->httpsSock.tcp.fd = -1;
 
     U_thread_create(&d->thread, httpThreadFunc, d);
 
@@ -476,15 +483,21 @@ HttpServer::HttpServer(QObject *parent) :
 
         if (d->httpsPort > 0 && d->httpsPort < 0xFFFF && !certPath.isEmpty() && !keyPath.isEmpty())
         {
-            bool ok;
-            const uint32_t listenIpv4 = QHostAddress(listenAddress).toIPv4Address(&ok);
+            bool ok = false;
+            const QHostAddress listenHost(listenAddress);
+            const uint32_t listenIpv4 = listenHost.toIPv4Address(&ok);
             if (ok)
             {
                 U_memcpy(addr.data, &listenIpv4, sizeof(listenIpv4));
             }
+            else if (listenHost.protocol() == QAbstractSocket::IPv6Protocol)
+            {
+                addr.af = N_AF_IPV6;
+                const Q_IPV6ADDR ip6 = listenHost.toIPv6Address();
+                U_memcpy(addr.data, ip6.c, 16);
+            }
 
             N_SslInit();
-            U_thread_mutex_init(&d->mutex);
             connect(this, &HttpServer::threadMessage, this, &HttpServer::processClients, Qt::QueuedConnection);
 
             if (N_SslServerInit(&d->httpsSock, &addr, d->httpsPort, certPath.toStdString().c_str(), keyPath.toStdString().c_str()))
