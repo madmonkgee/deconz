@@ -238,16 +238,10 @@ bool ConnMonitorDb::closeInterruptedSessions()
                 " WHERE stopped_ms IS NULL;");
 }
 
-bool ConnMonitorDb::open(const QString &path)
+bool ConnMonitorDb::openConnection(const QString &path, int flags)
 {
-    if (m_db)
-    {
-        return true;
-    }
-
     const QByteArray utf8 = path.toUtf8();
-    const int rc = sqlite3_open_v2(utf8.constData(), &m_db,
-                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+    const int rc = sqlite3_open_v2(utf8.constData(), &m_db, flags, nullptr);
     if (rc != SQLITE_OK)
     {
         m_lastError = QString::fromUtf8(m_db ? sqlite3_errmsg(m_db) : "open failed");
@@ -262,6 +256,38 @@ bool ConnMonitorDb::open(const QString &path)
     }
 
     m_path = path;
+    return true;
+}
+
+bool ConnMonitorDb::loadEventCount()
+{
+    sqlite3_stmt *countStmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM events", -1, &countStmt, nullptr) != SQLITE_OK ||
+        sqlite3_step(countStmt) != SQLITE_ROW)
+    {
+        m_lastError = QString::fromUtf8(sqlite3_errmsg(m_db));
+        sqlite3_finalize(countStmt);
+        DBG_Printf(DBG_ERROR, "conn_monitor: event count failed: %s\n", sqlite3_errmsg(m_db));
+        return false;
+    }
+    m_cachedCount = sqlite3_column_int64(countStmt, 0);
+    sqlite3_finalize(countStmt);
+    return true;
+}
+
+bool ConnMonitorDb::open(const QString &path)
+{
+    if (m_db)
+    {
+        return !m_readOnly;
+    }
+
+    if (!openConnection(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE))
+    {
+        return false;
+    }
+
+    m_readOnly = false;
 
     if (!exec("PRAGMA journal_mode=WAL;") ||
         !exec("PRAGMA synchronous=NORMAL;") ||
@@ -303,19 +329,41 @@ bool ConnMonitorDb::open(const QString &path)
         return false;
     }
 
-    sqlite3_stmt *countStmt = nullptr;
-    m_cachedCount = 0;
-    if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM events", -1, &countStmt, nullptr) != SQLITE_OK ||
-        sqlite3_step(countStmt) != SQLITE_ROW)
+    if (!loadEventCount())
     {
-        m_lastError = QString::fromUtf8(sqlite3_errmsg(m_db));
-        sqlite3_finalize(countStmt);
-        DBG_Printf(DBG_ERROR, "conn_monitor: event count failed: %s\n", sqlite3_errmsg(m_db));
         close();
         return false;
     }
-    m_cachedCount = sqlite3_column_int64(countStmt, 0);
-    sqlite3_finalize(countStmt);
+
+    m_pending.clear();
+    m_sessionId = 0;
+    m_sessionStored = 0;
+    m_sessionDropped = 0;
+    m_lastError.clear();
+    return true;
+}
+
+bool ConnMonitorDb::openReadOnly(const QString &path)
+{
+    if (m_db)
+    {
+        return m_readOnly;
+    }
+
+    if (!openConnection(path, SQLITE_OPEN_READONLY))
+    {
+        return false;
+    }
+
+    m_readOnly = true;
+    // Viewing runs on the UI thread. Do not wait if a capture writer holds the lock.
+    sqlite3_busy_timeout(m_db, 0);
+
+    if (!loadEventCount())
+    {
+        close();
+        return false;
+    }
 
     m_pending.clear();
     m_sessionId = 0;
@@ -377,17 +425,22 @@ void ConnMonitorDb::close()
 
     if (m_db)
     {
-        // Move everything into the main database file, so that file alone is a complete capture.
-        const int checkpointRc = sqlite3_wal_checkpoint_v2(m_db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
-        if (checkpointRc != SQLITE_OK)
+        // A read-only view must not rewrite the capture file. The write connection checkpoints on close.
+        if (!m_readOnly)
         {
-            m_lastError = QString::fromUtf8(sqlite3_errstr(checkpointRc));
-            DBG_Printf(DBG_INFO, "conn_monitor: WAL checkpoint on close incomplete: %s\n", sqlite3_errstr(checkpointRc));
+            // Move everything into the main database file, so that file alone is a complete capture.
+            const int checkpointRc = sqlite3_wal_checkpoint_v2(m_db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+            if (checkpointRc != SQLITE_OK)
+            {
+                m_lastError = QString::fromUtf8(sqlite3_errstr(checkpointRc));
+                DBG_Printf(DBG_INFO, "conn_monitor: WAL checkpoint on close incomplete: %s\n", sqlite3_errstr(checkpointRc));
+            }
         }
         sqlite3_close_v2(m_db);
         m_db = nullptr;
     }
 
+    m_readOnly = false;
     m_pending.clear();
     m_sessionId = 0;
     m_sessionStored = 0;
@@ -633,4 +686,133 @@ qint64 ConnMonitorDb::eventCount() const
 bool ConnMonitorDb::needsFlush() const
 {
     return m_pending.size() >= kFlushBatchSize;
+}
+
+static bool columnPresent(sqlite3_stmt *stmt, int index)
+{
+    return sqlite3_column_type(stmt, index) != SQLITE_NULL;
+}
+
+static bool parseIeee(sqlite3_stmt *stmt, int index, quint64 &value)
+{
+    if (!columnPresent(stmt, index))
+    {
+        return false;
+    }
+
+    const char *text = reinterpret_cast<const char *>(sqlite3_column_text(stmt, index));
+    if (!text)
+    {
+        return false;
+    }
+
+    bool ok = false;
+    value = QString::fromUtf8(text).toULongLong(&ok, 16);
+    return ok;
+}
+
+static void readOptionalInt(sqlite3_stmt *stmt, int index, bool &present, qint64 &value)
+{
+    present = columnPresent(stmt, index);
+    value = present ? sqlite3_column_int64(stmt, index) : 0;
+}
+
+bool ConnMonitorDb::readRecentEvents(QVector<ConnMonitorEvent> &events, int limit, bool batteryOnly)
+{
+    events.clear();
+    if (!m_db || limit <= 0)
+    {
+        return m_db != nullptr;
+    }
+
+    const char *sql = batteryOnly
+        ? "SELECT ts_utc, ts_ms, session_id, kind,"
+          " src_ieee, src_nwk, src_group, dst_ieee, dst_nwk, dst_group,"
+          " src_ep, dst_ep, profile_id, cluster_id,"
+          " lqi, rssi, prev_hop, status,"
+          " is_end_device, rx_on_when_idle, is_zombie, is_mains_powered, is_battery,"
+          " payload_len, id"
+          " FROM events WHERE is_battery = 1"
+          " ORDER BY id DESC LIMIT ?"
+        : "SELECT ts_utc, ts_ms, session_id, kind,"
+          " src_ieee, src_nwk, src_group, dst_ieee, dst_nwk, dst_group,"
+          " src_ep, dst_ep, profile_id, cluster_id,"
+          " lqi, rssi, prev_hop, status,"
+          " is_end_device, rx_on_when_idle, is_zombie, is_mains_powered, is_battery,"
+          " payload_len, id"
+          " FROM events"
+          " ORDER BY id DESC LIMIT ?";
+
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    {
+        m_lastError = QString::fromUtf8(sqlite3_errmsg(m_db));
+        sqlite3_finalize(stmt);
+        return false;
+    }
+
+    sqlite3_bind_int(stmt, 1, limit);
+
+    int stepRc = SQLITE_OK;
+    while ((stepRc = sqlite3_step(stmt)) == SQLITE_ROW)
+    {
+        ConnMonitorEvent event;
+        const char *ts = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+        const char *kind = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 3));
+        event.tsUtc = ts ? QString::fromUtf8(ts) : QString();
+        event.tsMs = sqlite3_column_int64(stmt, 1);
+        event.sessionId = sqlite3_column_int64(stmt, 2);
+        event.kind = kind ? QString::fromUtf8(kind) : QString();
+
+        event.hasSrcIeee = parseIeee(stmt, 4, event.srcIeee);
+        qint64 number = 0;
+        readOptionalInt(stmt, 5, event.hasSrcNwk, number);
+        event.srcNwk = static_cast<quint16>(number);
+        readOptionalInt(stmt, 6, event.hasSrcGroup, number);
+        event.srcGroup = static_cast<quint16>(number);
+        event.hasDstIeee = parseIeee(stmt, 7, event.dstIeee);
+        readOptionalInt(stmt, 8, event.hasDstNwk, number);
+        event.dstNwk = static_cast<quint16>(number);
+        readOptionalInt(stmt, 9, event.hasDstGroup, number);
+        event.dstGroup = static_cast<quint16>(number);
+        readOptionalInt(stmt, 10, event.hasSrcEp, number);
+        event.srcEp = static_cast<quint8>(number);
+        readOptionalInt(stmt, 11, event.hasDstEp, number);
+        event.dstEp = static_cast<quint8>(number);
+        readOptionalInt(stmt, 12, event.hasProfile, number);
+        event.profileId = static_cast<quint16>(number);
+        readOptionalInt(stmt, 13, event.hasCluster, number);
+        event.clusterId = static_cast<quint16>(number);
+        readOptionalInt(stmt, 14, event.hasLqi, number);
+        event.lqi = static_cast<quint8>(number);
+        readOptionalInt(stmt, 15, event.hasRssi, number);
+        event.rssi = static_cast<qint8>(number);
+        readOptionalInt(stmt, 16, event.hasPrevHop, number);
+        event.prevHop = static_cast<quint16>(number);
+        readOptionalInt(stmt, 17, event.hasStatus, number);
+        event.status = static_cast<quint8>(number);
+        readOptionalInt(stmt, 18, event.hasEndDevice, number);
+        event.isEndDevice = number != 0;
+        readOptionalInt(stmt, 19, event.hasRxOnWhenIdle, number);
+        event.rxOnWhenIdle = number != 0;
+        readOptionalInt(stmt, 20, event.hasZombie, number);
+        event.isZombie = number != 0;
+        readOptionalInt(stmt, 21, event.hasMainsPowered, number);
+        event.isMainsPowered = number != 0;
+        readOptionalInt(stmt, 22, event.hasBattery, number);
+        event.isBattery = number != 0;
+        readOptionalInt(stmt, 23, event.hasPayloadLen, number);
+        event.payloadLen = static_cast<int>(number);
+        event.id = sqlite3_column_int64(stmt, 24);
+        events.push_back(event);
+    }
+
+    sqlite3_finalize(stmt);
+    if (stepRc != SQLITE_DONE)
+    {
+        events.clear();
+        m_lastError = QString::fromUtf8(sqlite3_errmsg(m_db));
+        return false;
+    }
+    return true;
 }

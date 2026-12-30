@@ -8,6 +8,7 @@
 #include <QtPlugin>
 #include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 #include <QMetaObject>
 #include <QTimer>
 #include <QWidget>
@@ -59,9 +60,14 @@ bool ConnMonitorPlugin::ensureDb()
         m_db = new ConnMonitorDb;
     }
 
-    if (m_db->isOpen())
+    if (m_db->isOpen() && !m_db->isReadOnly())
     {
         return true;
+    }
+
+    if (m_db->isOpen())
+    {
+        m_db->close();
     }
 
     const QString dir = deCONZ::getStorageLocation(deCONZ::ApplicationsDataLocation);
@@ -152,6 +158,7 @@ void ConnMonitorPlugin::prepareUnload()
     {
         m_db->close();
     }
+    m_names.close();
 
     disconnectController();
 
@@ -246,6 +253,169 @@ qint64 ConnMonitorPlugin::eventCount() const
     return m_db ? m_db->eventCount() : 0;
 }
 
+void ConnMonitorPlugin::refreshNames()
+{
+    if (m_unloaded)
+    {
+        return;
+    }
+
+    ensureNames();
+}
+
+void ConnMonitorPlugin::prepareView()
+{
+    if (m_unloaded)
+    {
+        return;
+    }
+
+    if (!m_capturing)
+    {
+        ensureViewDb();
+    }
+    ensureNames();
+}
+
+bool ConnMonitorPlugin::ensureViewDb()
+{
+    if (!m_db)
+    {
+        m_db = new ConnMonitorDb;
+    }
+
+    if (m_db->isOpen())
+    {
+        return true;
+    }
+
+    const QString path = dbPath();
+    if (path.isEmpty() || !QFileInfo::exists(path))
+    {
+        return false;
+    }
+
+    if (!m_db->openReadOnly(path))
+    {
+        m_viewError = QLatin1String("failed to open conn_monitor.sqlite for viewing");
+        if (!m_db->lastError().isEmpty())
+        {
+            m_viewError += QLatin1String(": ") + m_db->lastError();
+        }
+        return false;
+    }
+
+    m_viewError.clear();
+    return true;
+}
+
+void ConnMonitorPlugin::closeViewDb()
+{
+    if (m_capturing || !m_db || !m_db->isReadOnly())
+    {
+        return;
+    }
+
+    m_db->close();
+}
+
+void ConnMonitorPlugin::ensureNames()
+{
+    const QString dir = deCONZ::getStorageLocation(deCONZ::ApplicationsDataLocation);
+    if (dir.isEmpty())
+    {
+        return;
+    }
+
+    const QString path = dir + QLatin1String("/zll.db");
+    if (!QFileInfo::exists(path))
+    {
+        return;
+    }
+
+    if (m_names.open(path))
+    {
+        m_names.refreshIfDue(QDateTime::currentMSecsSinceEpoch(), 30000);
+    }
+}
+
+static bool eventIsBattery(const ConnMonitorEvent &event)
+{
+    return event.hasBattery && event.isBattery;
+}
+
+bool ConnMonitorPlugin::recentEvents(QVector<ConnMonitorEvent> &events, int limit, bool batteryOnly)
+{
+    events.clear();
+    if (limit <= 0)
+    {
+        return true;
+    }
+
+    if (!m_db || !m_db->isOpen())
+    {
+        const QString path = dbPath();
+        if (path.isEmpty() || !QFileInfo::exists(path))
+        {
+            m_viewError.clear();
+            return true;
+        }
+        return false;
+    }
+
+    const QVector<ConnMonitorEvent> &pending = m_db->pendingEvents();
+    for (int i = pending.size() - 1; i >= 0 && events.size() < limit; i--)
+    {
+        if (!batteryOnly || eventIsBattery(pending.at(i)))
+        {
+            events.push_back(pending.at(i));
+        }
+    }
+
+    if (events.size() < limit)
+    {
+        QVector<ConnMonitorEvent> stored;
+        if (!m_db->readRecentEvents(stored, limit - events.size(), batteryOnly))
+        {
+            events.clear();
+            if (!m_capturing)
+            {
+                m_viewError = m_db->lastError().isEmpty()
+                    ? QLatin1String("failed to read recent events")
+                    : m_db->lastError();
+            }
+            return false;
+        }
+        events += stored;
+    }
+
+    m_viewError.clear();
+    return true;
+}
+
+QString ConnMonitorPlugin::displayName(bool hasIeee, quint64 ieee, bool hasEndpoint, quint8 endpoint) const
+{
+    if (!hasIeee)
+    {
+        return QString();
+    }
+
+    return m_names.nameForIeee(ieee, hasEndpoint, endpoint);
+}
+
+QString ConnMonitorPlugin::displayNameForNwk(quint16 nwk) const
+{
+    deCONZ::Address addr;
+    addr.setNwk(nwk);
+    const deCONZ::Node *node = findNode(addr);
+    if (node && node->address().hasExt())
+    {
+        return displayName(true, node->address().ext(), false, 0);
+    }
+
+    return QStringLiteral("0x%1").arg(nwk, 4, 16, QLatin1Char('0'));
+}
+
 qint64 ConnMonitorPlugin::sessionEventCount() const
 {
     return m_db ? m_db->sessionEventCount() : 0;
@@ -291,7 +461,7 @@ void ConnMonitorPlugin::scheduleAutoStop()
     m_autoStopTimer->start(ms);
 }
 
-bool ConnMonitorPlugin::startCapture(bool stopAfterInterval, int durationMinutes)
+bool ConnMonitorPlugin::startCapture(bool stopAfterInterval, int durationMinutes, bool batteryOnly)
 {
     m_lastError.clear();
 
@@ -340,6 +510,7 @@ bool ConnMonitorPlugin::startCapture(bool stopAfterInterval, int durationMinutes
 
     m_capturing = true;
     m_timerUsed = stopAfterInterval;
+    m_batteryOnly = batteryOnly;
     m_durationMinutes = durationMinutes;
     m_sessionDurationMs = durationMs;
     m_sessionClock.start();
@@ -350,13 +521,13 @@ bool ConnMonitorPlugin::startCapture(bool stopAfterInterval, int durationMinutes
 
     if (stopAfterInterval)
     {
-        DBG_Printf(DBG_INFO, "conn_monitor: started capture, stop after %d min, session %lld\n",
-                   durationMinutes, static_cast<long long>(m_sessionId));
+        DBG_Printf(DBG_INFO, "conn_monitor: started capture, stop after %d min, battery only %d, session %lld\n",
+                   durationMinutes, batteryOnly ? 1 : 0, static_cast<long long>(m_sessionId));
     }
     else
     {
-        DBG_Printf(DBG_INFO, "conn_monitor: started capture until stopped, session %lld\n",
-                   static_cast<long long>(m_sessionId));
+        DBG_Printf(DBG_INFO, "conn_monitor: started capture until stopped, battery only %d, session %lld\n",
+                   batteryOnly ? 1 : 0, static_cast<long long>(m_sessionId));
     }
     emit captureStateChanged();
     return true;
@@ -430,6 +601,7 @@ bool ConnMonitorPlugin::stopCapture()
     m_sessionDurationMs = 0;
     m_sessionClock.invalidate();
     m_timerUsed = false;
+    m_batteryOnly = false;
     m_durationMinutes = 0;
     emit captureStateChanged();
     return true;
@@ -635,6 +807,13 @@ void ConnMonitorPlugin::recordEvent(ConnMonitorEvent &event)
     if (intervalElapsed())
     {
         stopCapture();
+        return;
+    }
+
+    // Battery-only captures keep the subject device of the event: the source for
+    // incoming APS and node events, and the destination for outgoing confirms.
+    if (m_batteryOnly && !(event.hasBattery && event.isBattery))
+    {
         return;
     }
 

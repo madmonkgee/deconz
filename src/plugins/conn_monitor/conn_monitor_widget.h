@@ -3,10 +3,14 @@
 
 #include <QWidget>
 
+#include <QHideEvent>
+#include <QShowEvent>
+
 class QCheckBox;
 class QLabel;
 class QPushButton;
 class QSpinBox;
+class QTableWidget;
 class QTimer;
 class ConnMonitorPlugin;
 
@@ -28,6 +32,10 @@ public Q_SLOTS:
     void stopAfterToggled(bool checked);
     void refresh();
 
+protected:
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
+
 private:
     ConnMonitorPlugin *m_plugin = nullptr;
     QLabel *m_status = nullptr;
@@ -36,8 +44,14 @@ private:
     QPushButton *m_start = nullptr;
     QPushButton *m_stop = nullptr;
     QCheckBox *m_stopAfter = nullptr;
+    QCheckBox *m_batteryOnly = nullptr;
     QSpinBox *m_durationMinutes = nullptr;
+    QTableWidget *m_events = nullptr;
     QTimer *m_refreshTimer = nullptr;
+    QString m_eventFingerprint;
+    QString m_eventViewKey;
+    void refreshEvents();
+    void refreshHopNames();
 };
 
 #endif // CONN_MONITOR_WIDGET_H
