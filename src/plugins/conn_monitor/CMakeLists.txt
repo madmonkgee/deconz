@@ -26,7 +26,63 @@ endif()
 
 include(FetchContent)
 
+set(CONN_MONITOR_GATEWAY_LIBDIR "")
+
 if (NOT DECONZ_FULL_BUILD)
+    # Prefer the libraries already installed with the gateway. A standalone
+    # FetchContent build links copies from the build tree and embeds that path.
+    find_library(CONN_MONITOR_DECONZ_LIBRARY
+        NAMES deCONZ
+        PATHS /usr/lib /usr/lib/${CMAKE_LIBRARY_ARCHITECTURE} /usr/local/lib
+    )
+    find_library(CONN_MONITOR_SQLITE_LIBRARY
+        NAMES deconzsqlite3
+        PATHS /usr/lib /usr/lib/${CMAKE_LIBRARY_ARCHITECTURE} /usr/local/lib
+    )
+    find_path(CONN_MONITOR_DECONZ_INCLUDE_DIR
+        NAMES deconz/node.h
+        PATHS /usr/include "${CMAKE_CURRENT_LIST_DIR}/../../lib"
+    )
+    find_path(CONN_MONITOR_SQLITE_INCLUDE_DIR
+        NAMES sqlite3.h
+        PATHS /usr/include
+    )
+
+    if (CONN_MONITOR_DECONZ_LIBRARY AND NOT CONN_MONITOR_DECONZ_INCLUDE_DIR)
+        # The gateway package installs libdeCONZ, but not its headers.
+        FetchContent_Declare(
+          deconzlib
+          GIT_REPOSITORY https://github.com/dresden-elektronik/deconz-lib.git
+          GIT_TAG        main
+        )
+        FetchContent_GetProperties(deconzlib)
+        if (NOT deconzlib_POPULATED)
+            FetchContent_Populate(deconzlib)
+        endif()
+        set(CONN_MONITOR_DECONZ_INCLUDE_DIR "${deconzlib_SOURCE_DIR}")
+    endif()
+
+    if (CONN_MONITOR_DECONZ_LIBRARY AND CONN_MONITOR_SQLITE_LIBRARY
+        AND CONN_MONITOR_DECONZ_INCLUDE_DIR AND CONN_MONITOR_SQLITE_INCLUDE_DIR)
+        add_library(deCONZLib SHARED IMPORTED)
+        set_target_properties(deCONZLib PROPERTIES
+            IMPORTED_LOCATION "${CONN_MONITOR_DECONZ_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${CONN_MONITOR_DECONZ_INCLUDE_DIR};${CONN_MONITOR_DECONZ_INCLUDE_DIR}/deconz"
+        )
+
+        add_library(deconzsqlite3 SHARED IMPORTED)
+        add_library(SQLite::SQLite3 ALIAS deconzsqlite3)
+        set_target_properties(deconzsqlite3 PROPERTIES
+            IMPORTED_LOCATION "${CONN_MONITOR_SQLITE_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${CONN_MONITOR_SQLITE_INCLUDE_DIR}"
+        )
+
+        get_filename_component(CONN_MONITOR_GATEWAY_LIBDIR "${CONN_MONITOR_DECONZ_LIBRARY}" DIRECTORY)
+        message(STATUS "conn_monitor_plugin links ${CONN_MONITOR_DECONZ_LIBRARY} and ${CONN_MONITOR_SQLITE_LIBRARY}")
+    endif()
+endif()
+
+if (NOT DECONZ_FULL_BUILD AND NOT TARGET deCONZLib)
 
 FetchContent_Declare(
   deconzlib
@@ -46,7 +102,7 @@ endif() # NOT DECONZ_FULL_BUILD
 
 #--- SQLite -----------------------------------------------------------
 # Full deCONZ builds provide SQLite::SQLite3 (ALIAS deconzsqlite3) from lib/sqlite3.
-# Standalone plugin builds reuse the in-tree amalgamation fetch.
+# Standalone plugin builds reuse the in-tree amalgamation fetch when the gateway library is absent.
 if (NOT TARGET SQLite::SQLite3)
     if (EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../../lib/sqlite3/CMakeLists.txt")
         add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../../lib/sqlite3"
@@ -96,6 +152,13 @@ if (UNIX)
     if (APPLE)
         set_target_properties(${PROJECT_NAME} PROPERTIES
             INSTALL_RPATH @loader_path)
+    elseif (CONN_MONITOR_GATEWAY_LIBDIR)
+        # The copied plugin must load the gateway libraries, not the build tree.
+        set_target_properties(${PROJECT_NAME} PROPERTIES
+            BUILD_RPATH "${CONN_MONITOR_GATEWAY_LIBDIR}"
+            INSTALL_RPATH "${CONN_MONITOR_GATEWAY_LIBDIR}"
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH_USE_LINK_PATH OFF)
     else()
         set_target_properties(${PROJECT_NAME} PROPERTIES
             INSTALL_RPATH "${CMAKE_INSTALL_FULL_LIBDIR}")
