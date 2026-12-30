@@ -11,6 +11,7 @@ struct sqlite3_stmt;
 struct ConnMonitorEvent
 {
     QString tsUtc;
+    qint64 id = 0;
     qint64 tsMs = 0;
     qint64 sessionId = 0;
     QString kind;
@@ -63,8 +64,11 @@ public:
     ~ConnMonitorDb();
 
     bool open(const QString &path);
+    //! Opens an existing capture database for reading only. Does not create, migrate, or repair it.
+    bool openReadOnly(const QString &path);
     void close();
     bool isOpen() const { return m_db != nullptr; }
+    bool isReadOnly() const { return m_db != nullptr && m_readOnly; }
     QString path() const { return m_path; }
 
     qint64 startSession(bool timerUsed, int durationMinutes, qint64 startedMs, qint64 endsMs, const QString &startedUtc);
@@ -74,6 +78,9 @@ public:
     bool flush();
     bool needsFlush() const;
     qint64 eventCount() const;
+    const QVector<ConnMonitorEvent> &pendingEvents() const { return m_pending; }
+    //! Newest stored events first. When \p batteryOnly is set, only rows with is_battery = 1.
+    bool readRecentEvents(QVector<ConnMonitorEvent> &events, int limit, bool batteryOnly);
     //! Events of the current session which are stored or wait to be stored.
     qint64 sessionEventCount() const { return m_sessionStored + m_pending.size(); }
     //! Events of the current session which were lost, because the database could not be written.
@@ -92,9 +99,13 @@ private:
     void bindOptionalInt(sqlite3_stmt *stmt, int index, bool present, qint64 value);
     void bindOptionalText(sqlite3_stmt *stmt, int index, bool present, const QString &value);
 
+    bool openConnection(const QString &path, int flags);
+    bool loadEventCount();
+
     sqlite3 *m_db = nullptr;
     sqlite3_stmt *m_insertStmt = nullptr;
     QString m_path;
+    bool m_readOnly = false;
     QVector<ConnMonitorEvent> m_pending;
     qint64 m_sessionId = 0;
     qint64 m_sessionStored = 0;

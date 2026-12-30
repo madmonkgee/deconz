@@ -8,7 +8,8 @@ set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
-set(CMAKE_CXX_STANDARD 14)
+# Qt 6.8 requires C++17.
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(CMAKE_C_VISIBILITY_PRESET hidden)
@@ -50,6 +51,10 @@ if (NOT TARGET SQLite::SQLite3)
     if (EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../../lib/sqlite3/CMakeLists.txt")
         add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../../lib/sqlite3"
                          "${CMAKE_CURRENT_BINARY_DIR}/sqlite3")
+        # The plugin hides its own symbols. SQLite must still export sqlite3_* for the plugin to load.
+        set_target_properties(deconzsqlite3 PROPERTIES
+            C_VISIBILITY_PRESET default
+            VISIBILITY_INLINES_HIDDEN OFF)
     else()
         message(FATAL_ERROR "conn_monitor_plugin requires SQLite::SQLite3 (deconzsqlite3)")
     endif()
@@ -60,6 +65,7 @@ set(PLUGIN_INCLUDE_FILES
     conn_monitor_plugin.h
     conn_monitor_widget.h
     conn_monitor_db.h
+    conn_monitor_names.h
 )
 
 add_library(${PROJECT_NAME} SHARED
@@ -68,6 +74,7 @@ add_library(${PROJECT_NAME} SHARED
     conn_monitor_plugin.cpp
     conn_monitor_widget.cpp
     conn_monitor_db.cpp
+    conn_monitor_names.cpp
 )
 
 set_target_properties(${PROJECT_NAME} PROPERTIES
